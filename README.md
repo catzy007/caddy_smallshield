@@ -4,7 +4,7 @@
 
 A Caddy middleware that filters requests by IP using a **policy chain**: an ordered list of IP sets, each with configurable outcomes depending on whether the client IP is found or not.
 
-Works with IPv4. Files are loaded at startup.
+Works with IPv4 and IPv6. Files are loaded at startup.
 
 ---
 
@@ -59,13 +59,17 @@ Lines beginning with `#` and blank lines are skipped.
 # example list
 10.0.0.0/8
 172.16.0.0/12
-192.168.1.42           # bare IP, treated as /32
+192.168.1.42           # bare IPv4, treated as /32
+2001:db8::/32          # IPv6 CIDR
+2001:db8::1            # bare IPv6, treated as /128
 1.2.3.0/24  ; some note about this range
 ```
 
 Supported formats per line:
-- CIDR notation: `1.2.3.0/24`
-- Single IP: `1.2.3.4` (treated as `1.2.3.4/32`)
+- IPv4 CIDR: `1.2.3.0/24`
+- IPv6 CIDR: `2001:db8::/32`
+- Single IPv4: `1.2.3.4` (treated as `1.2.3.4/32`)
+- Single IPv6: `2001:db8::1` (treated as `2001:db8::1/128`)
 - Any of the above embedded in a line of text (e.g. a comment before/after)
 
 ---
@@ -106,7 +110,7 @@ Supported formats per line:
 When enabled, logs every blocked request to Caddy's `info` channel.
 
 **`when_ipv6`** (status code, optional)
-Action for IPv6 clients, which cannot be looked up in IPv4 lists. If omitted, IPv6 requests pass through. Set to `403` to block them, or `200` to explicitly allow them (same as omitting). Setting 200/not setting effectively disables the rules engine.
+Fallback action for IPv6 clients that are not matched by any list. If omitted, unmatched IPv6 requests pass through. Set to `403` to block unmatched IPv6 clients, or `200` to explicitly allow them (same as omitting).
 
 **`lists { ... }`**
 Ordered list of IP sets. Each entry is an `entry { }` block with:

@@ -83,18 +83,7 @@ func (m *CaddySmallShield) Provision(ctx caddy.Context) error {
 
 func (m CaddySmallShield) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	ip := caddyhttp.GetVar(r.Context(), caddyhttp.ClientIPVarKey).(string)
-
-	// IPv6 addresses cannot be looked up in IPv4 lists: apply when_ipv6 policy.
-	if parsed := net.ParseIP(ip); parsed == nil || parsed.To4() == nil {
-		if m.whenIPv6 == nil || *m.whenIPv6 == http.StatusOK {
-			return next.ServeHTTP(w, r)
-		}
-		reason := fmt.Sprintf("IPv6 address %s rejected by when_ipv6 policy", ip)
-		if m.logBlockings {
-			m.logger.Sugar().Infof("blocked: %s", reason)
-		}
-		return caddyhttp.Error(*m.whenIPv6, errors.New(reason))
-	}
+	parsed := net.ParseIP(ip)
 
 	for _, list := range m.Lists {
 		inList, err := list.cidrs.CheckIP(ip)
@@ -125,7 +114,17 @@ func (m CaddySmallShield) ServeHTTP(w http.ResponseWriter, r *http.Request, next
 		return caddyhttp.Error(*code, errors.New(reason))
 	}
 
-	// All lists exhausted without a decision: pass through.
+	// All lists exhausted without a decision. Apply the IPv6 fallback policy
+	// (when_ipv6) when the client is IPv6 (or unparseable), then pass through.
+	if parsed == nil || parsed.To4() == nil {
+		if m.whenIPv6 != nil && *m.whenIPv6 != http.StatusOK {
+			reason := fmt.Sprintf("IPv6 address %s rejected by when_ipv6 policy", ip)
+			if m.logBlockings {
+				m.logger.Sugar().Infof("blocked: %s", reason)
+			}
+			return caddyhttp.Error(*m.whenIPv6, errors.New(reason))
+		}
+	}
 	return next.ServeHTTP(w, r)
 }
 

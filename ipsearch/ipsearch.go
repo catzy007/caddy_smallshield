@@ -2,20 +2,24 @@ package ipsearch
 
 import (
 	"errors"
+	"math/big"
+	"net/netip"
 	"os"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 )
 
 // Using sorted intervals + binary search.
-// Optimized for build-once-query-many: all ranges are sorted and merged on first
-// lookup (or after any mutation), then queries use binary search on a flat array.
+//
+// Intervals are stored in a canonical 16-byte form: IPv4 addresses are mapped
+// to their IPv4-mapped IPv6 representation (::ffff:a.b.c.d), so a single
+// totally-ordered address space covers both IPv4 and IPv6. A lookup therefore
+// works for either family with one binary search over a flat array.
 
 type interval struct {
-	lo, hi uint32
+	lo, hi netip.Addr
 }
 
 type IPSearch struct {
@@ -36,59 +40,96 @@ func NewIPTree(threadSafe bool) *IPSearch {
 	return ret
 }
 
-func parseCIDR(rangip string) (uint32, uint32, error) {
-	parts := strings.Split(rangip, "/")
-	if len(parts) != 2 {
-		return 0, 0, errors.New("invalid CIDR notation: " + rangip)
+// canonical normalises an address to its 16-byte form so IPv4 and IPv6 share
+// one ordered space. IPv4 becomes its IPv4-mapped IPv6 equivalent.
+func canonical(a netip.Addr) netip.Addr {
+	a = a.WithZone("")
+	if a.Is4() {
+		return netip.AddrFrom16(a.As16())
 	}
-	dotParts := strings.Split(parts[0], ".")
-	if len(dotParts) != 4 {
-		return 0, 0, errors.New("invalid IPv4 address: " + parts[0])
+	return a
+}
+
+// addTo returns a + delta, operating on the 16-byte big-endian form.
+func addTo(a netip.Addr, delta *big.Int) netip.Addr {
+	a16 := a.As16()
+	b := new(big.Int).SetBytes(a16[:])
+	b.Add(b, delta)
+	buf := b.Bytes()
+	if len(buf) > 16 {
+		buf = buf[len(buf)-16:]
 	}
-	prefix, err := strconv.Atoi(parts[1])
+	var b16 [16]byte
+	copy(b16[16-len(buf):], buf)
+	return netip.AddrFrom16(b16)
+}
+
+// next returns the smallest address strictly greater than a.
+func next(a netip.Addr) netip.Addr {
+	return addTo(a, big.NewInt(1))
+}
+
+// parseCIDR returns the inclusive [lo, hi] range covered by a CIDR (or a bare
+// IP, treated as /32 for IPv4 and /128 for IPv6). Returned addresses are in
+// canonical 16-byte form.
+func parseCIDR(rangip string) (netip.Addr, netip.Addr, error) {
+	rangip = strings.TrimSpace(rangip)
+	p, err := netip.ParsePrefix(rangip)
 	if err != nil {
-		return 0, 0, err
-	}
-	var ip uint32
-	for i := 0; i < 4; i++ {
-		v, err := strconv.Atoi(dotParts[i])
-		if err != nil {
-			return 0, 0, err
+		a, aerr := netip.ParseAddr(rangip)
+		if aerr != nil {
+			return netip.Addr{}, netip.Addr{}, errors.New("invalid IP or CIDR: " + rangip)
 		}
-		ip = (ip << 8) | uint32(v)
+		p = netip.PrefixFrom(a, a.BitLen())
 	}
-	mask := uint32(0xFFFFFFFF) << uint(32-prefix)
-	lo := ip & mask
-	hi := lo | ^mask
+	p = p.Masked()
+	a := p.Addr()
+
+	hostBits := 0
+	if a.Is4() {
+		hostBits = 32 - p.Bits()
+	} else {
+		hostBits = 128 - p.Bits()
+	}
+
+	lo := canonical(a)
+	hi := lo
+	if hostBits > 0 {
+		delta := new(big.Int).Lsh(big.NewInt(1), uint(hostBits))
+		delta.Sub(delta, big.NewInt(1))
+		hi = addTo(lo, delta)
+	}
 	return lo, hi, nil
 }
 
-func parseIP(ip string) (uint32, error) {
-	parts := strings.Split(ip, ".")
-	if len(parts) != 4 {
-		return 0, errors.New("invalid IPv4 address: " + ip)
+// parseIP normalises a client IP string to its canonical 16-byte form.
+func parseIP(ip string) (netip.Addr, error) {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return netip.Addr{}, err
 	}
-	var result uint32
-	for i := 0; i < 4; i++ {
-		v, err := strconv.Atoi(parts[i])
-		if err != nil {
-			return 0, err
-		}
-		result = (result << 8) | uint32(v)
+	return canonical(a), nil
+}
+
+// merged reports whether r overlaps, or is adjacent to, last.
+func merged(last, r interval) bool {
+	if r.lo.Compare(last.hi) <= 0 {
+		return true
 	}
-	return result, nil
+	nxt := next(last.hi)
+	return nxt.Compare(last.hi) > 0 && r.lo.Compare(nxt) <= 0
 }
 
 func (ipt *IPSearch) build() {
 	sort.Slice(ipt.pending, func(i, j int) bool {
-		return ipt.pending[i].lo < ipt.pending[j].lo
+		return ipt.pending[i].lo.Compare(ipt.pending[j].lo) < 0
 	})
 	ipt.ranges = ipt.ranges[:0]
 	for _, r := range ipt.pending {
 		if len(ipt.ranges) > 0 {
 			last := &ipt.ranges[len(ipt.ranges)-1]
-			if r.lo <= last.hi+1 {
-				if r.hi > last.hi {
+			if merged(*last, r) {
+				if r.hi.Compare(last.hi) > 0 {
 					last.hi = r.hi
 				}
 				continue
@@ -141,15 +182,15 @@ func (ipt *IPSearch) CheckIP(ip string) (bool, error) {
 	}
 
 	i := sort.Search(len(ipt.ranges), func(i int) bool {
-		return ipt.ranges[i].hi >= ipVal
+		return ipt.ranges[i].hi.Compare(ipVal) >= 0
 	})
-	if i < len(ipt.ranges) && ipt.ranges[i].lo <= ipVal {
+	if i < len(ipt.ranges) && ipt.ranges[i].lo.Compare(ipVal) <= 0 {
 		return true, nil
 	}
 	return false, nil
 }
 
-// Returns the number of merged intervals (equivalent to NodesNumber in iptree).
+// NodesNumber returns the number of merged intervals.
 func (ipt *IPSearch) NodesNumber() int {
 	if ipt.threadSafe {
 		ipt.mutex.RLock()
@@ -169,15 +210,23 @@ func (ipt *IPSearch) IPRangesIngested() int {
 	return ipt.iptotal
 }
 
-var cidrRegex = regexp.MustCompile(`\b(\d{1,3}(\.\d{1,3}){3}/\d{1,2})\b`)
-var ipRegex = regexp.MustCompile(`\b(\d{1,3}(\.\d{1,3}){3})\b`)
+var v4cidrRegex = regexp.MustCompile(`\b(\d{1,3}(\.\d{1,3}){3}/\d{1,2})\b`)
+var v4ipRegex = regexp.MustCompile(`\b(\d{1,3}(\.\d{1,3}){3})\b`)
+var v6cidrRegex = regexp.MustCompile(`[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,}/\d{1,3}`)
+var v6ipRegex = regexp.MustCompile(`[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,}`)
 
 func line2IPRange(line string) string {
-	if cidrMatch := cidrRegex.FindString(line); cidrMatch != "" {
-		return cidrMatch
+	if m := v4cidrRegex.FindString(line); m != "" {
+		return m
 	}
-	if ipMatch := ipRegex.FindString(line); ipMatch != "" {
-		return ipMatch + "/32"
+	if m := v6cidrRegex.FindString(line); m != "" {
+		return m
+	}
+	if m := v4ipRegex.FindString(line); m != "" {
+		return m + "/32"
+	}
+	if m := v6ipRegex.FindString(line); m != "" {
+		return m + "/128"
 	}
 	return ""
 }
@@ -195,7 +244,7 @@ func NewFromFile(path string, threadSafe bool) (*IPSearch, error) {
 		}
 		cidr := line2IPRange(line)
 		if cidr != "" {
-			ipt.ingest(cidr)
+			_ = ipt.ingest(cidr)
 		}
 	}
 	ipt.build()
